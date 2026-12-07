@@ -1,6 +1,8 @@
-name: Dependency Security Audit
+name: CI
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -9,38 +11,62 @@ permissions:
   contents: read
 
 jobs:
-  audit:
+  build:
+    name: Build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
       - name: Install locked dependencies
-        run: npm ci
-      - name: Run npm audit
+        run: npm ci --no-audit
+      - name: Lint
+        id: lint
+        continue-on-error: true
+        run: npm run lint
+      - name: Report lint failures
+        if: steps.lint.outcome == 'failure'
+        run: echo "::warning::Lint reported errors. See the Lint step for details."
+      - name: Build application
+        run: npm run build
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Audit locked dependencies
         shell: bash
         run: |
-          set +e
-          npm audit --json > audit-report.json
+          audit_status=0
+          npm audit --audit-level=high --json > audit-report.json || audit_status=$?
           node -e '
-            const fs = require("fs");
-            const r = JSON.parse(fs.readFileSync("audit-report.json", "utf8"));
-            console.log("Vulnerability totals:", JSON.stringify(r.metadata?.vulnerabilities ?? {}));
-            for (const [name, item] of Object.entries(r.vulnerabilities ?? {})) {
-              console.log(JSON.stringify({
-                name,
-                severity: item.severity,
-                direct: item.isDirect,
-                range: item.range,
-                fixAvailable: item.fixAvailable,
-                via: item.via.map(v => typeof v === "string" ? v : {name:v.name, title:v.title, range:v.range, url:v.url})
-              }));
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("audit-report.json", "utf8"));
+            if (report.error || !report.metadata?.vulnerabilities) {
+              console.error(report.error ?? "Missing npm audit totals");
+              process.exit(1);
+            }
+            console.log("Vulnerability totals:", JSON.stringify(report.metadata.vulnerabilities));
+            for (const [name, item] of Object.entries(report.vulnerabilities ?? {})) {
+              console.log(`${item.severity}: ${name} (${item.range})`);
             }
           '
-          exit 0
+          exit "$audit_status"
       - name: Upload audit report
+        if: always()
         uses: actions/upload-artifact@v5
         with:
           name: npm-audit-report
